@@ -1,0 +1,7 @@
+Package {
+    name: "ulid"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Random]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

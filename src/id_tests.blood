@@ -1,0 +1,97 @@
+namespace ulid;
+
+test "reference text and binary layout" {
+    let id = parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")?
+    assert id.timestamp_ms() == 1469922850259
+    assert id.encode() == "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    assert from_bytes(id.to_bytes())? == id
+}
+
+test "both ends of the 128-bit range and all overflow prefixes" {
+    let zero = from_bytes([0u8; 16])?
+    let max = from_bytes([255u8; 16])?
+    assert zero.encode() == "00000000000000000000000000"
+    assert max.encode() == "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"
+    assert parse("7zzzzzzzzzzzzzzzzzzzzzzzzz")? == max
+    assert max.timestamp_ms() == MAX_TIMESTAMP_MS
+    assert from_parts(0, [0u8; 10])? == zero
+    assert from_parts(MAX_TIMESTAMP_MS, [255u8; 10])? == max
+    assert (try from_parts(MAX_TIMESTAMP_MS + 1, [0u8; 10])).is_err()
+    for i in 8..32 {
+        let bad = "${ALPHABET[i..i+1]}0000000000000000000000000"
+        assert (try parse(bad)) is .Err(Error.Overflow)
+    }
+}
+
+test "binary values and suffixes require exactly 16 and 10 bytes" {
+    for n in 0..33 {
+        let bytes = Vec.filled<u8>(n, 0)
+        assert (try from_bytes(bytes)).is_ok() == (n == 16)
+        assert (try from_parts(0, bytes)).is_ok() == (n == 10)
+    }
+}
+
+// Read individual network-order bits, starting with two padding bits.
+// This oracle shares neither the word layout nor the shifts of the codec.
+priv fn reference(bytes: [u8]) -> str {
+    let out = ""
+    for group in 0..26 {
+        let index = 0u64
+        for bit in 0..5 {
+            let pos = group * 5 + bit
+            if pos < 2 { continue }
+            let i = pos - 2
+            index = 2 * index + ((bytes[i / 8].to_u64() >> (7 - i % 8)) & 1)
+        }
+        out.push("0123456789ABCDEFGHJKMNPQRSTVWXYZ"[index..index + 1])
+    }
+    out
+}
+
+priv fn sample(mut t: std.Tape) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    for i in 0..16 { bytes[i] = t.pick(256).to_u8() }
+    bytes
+}
+
+test "arbitrary bytes agree with reference Base32, timestamp, parts and mixed case" {
+    verify.property(name: "ULID round trips", trials: 512) { mut t =>
+        let bytes = sample(mut t)
+        let .Ok(id) = try from_bytes(bytes) else { return false }
+        let text = id.encode()
+        let ms = 0u64
+        for i in 0..6 { ms = ms * 256 + bytes[i].to_u64() }
+        let split = t.pick(27)
+        let mixed = "${std.text.ascii_lower_str(text[0..split].clone())}${text[split..26]}"
+        let .Ok(upper) = try parse(text) else { return false }
+        let .Ok(lower) = try parse(mixed) else { return false }
+        let .Ok(parts) = try from_parts(ms, bytes[6..16]) else { return false }
+        id == upper && id == lower && id == parts && id.timestamp_ms() == ms &&
+            id.to_bytes() == bytes && text == reference(bytes) && "$id" == text
+    }
+}
+
+test "numeric, text and binary order agree" {
+    verify.property(name: "ULID order", trials: 512) { mut t =>
+        let a = sample(mut t)
+        let b = sample(mut t)
+        // Exercise comparisons decided by any byte, including the low word.
+        for i in 0..t.pick(17) { b[i] = a[i] }
+        let .Ok(x) = try from_bytes(a) else { return false }
+        let .Ok(y) = try from_bytes(b) else { return false }
+        let order = std.Ord.cmp(x, y)
+        order == std.Ord.cmp(x.encode(), y.encode()) &&
+            order == std.Ord.cmp(std.enc.hex_str(a), std.enc.hex_str(b))
+    }
+}
+
+test "an illegal byte anywhere rejects the whole value" {
+    verify.property(name: "ULID malformed", trials: 512) { mut t =>
+        let text = reference(sample(mut t))
+        let i = t.pick(26)
+        let invalid = ["i", "L", "O", "U", "l", "o", "u", "I", "-", " ", "\n", "\u{0000}", "/", ":", "[", "é", ""]
+        let replacement = invalid[t.pick(invalid.len())]
+        let bad = "${text[0..i]}$replacement${text[i+1..26]}"
+        (try parse(bad)).is_err() && (try parse("${text}0")).is_err()
+    }
+}

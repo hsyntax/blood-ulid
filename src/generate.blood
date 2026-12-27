@@ -1,0 +1,52 @@
+namespace ulid;
+
+priv fn clock_ms() -> u64 needs { std.sys.Clock } fails { Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail Error.InvalidTimestamp }
+    (ns / 1_000_000).to_u64()
+}
+
+/// Generate an independent 80-bit random suffix at a supplied Unix millisecond.
+pub fn generate_at(timestamp_ms: u64) -> Id needs { std.sys.Random } fails { Error } {
+    if timestamp_ms > MAX_TIMESTAMP_MS { fail Error.InvalidTimestamp }
+    let bytes = std.sys.Random.bytes(10) ?? fail Error.RandomUnavailable
+    if bytes.len() != 10 { fail Error.RandomUnavailable }
+    from_parts(timestamp_ms, bytes)?
+}
+
+pub fn generate() -> Id needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    generate_at(clock_ms()?)?
+}
+
+/// A single owner's increasing stream. Keep the same instance across calls.
+pub struct Sequence {
+    priv last: Option<Id> = .None,
+}
+
+pub fn Sequence.new() -> Sequence { Sequence {} }
+
+priv fn increment(id: Id) -> Id fails { Error } {
+    if id.lo < std.u64.MAX { return Id { hi: id.hi, lo: id.lo + 1 } }
+    if (id.hi & 0xffff) == 0xffff { fail Error.Exhausted }
+    Id { hi: id.hi + 1, lo: 0 }
+}
+
+/// Equal or regressing timestamps increment the previous suffix. On failure
+/// the sequence remains unchanged. A later millisecond can recover exhaustion.
+pub fn Sequence.next_at(mut sequence: Sequence, timestamp_ms: u64) -> Id
+    needs { std.sys.Random } fails { Error } {
+    if sequence.last is .Some(previous) {
+        if timestamp_ms <= previous.timestamp_ms() {
+            let id = increment(previous)?
+            sequence.last = .Some(id)
+            return id
+        }
+    }
+    let fresh = generate_at(timestamp_ms)?
+    sequence.last = .Some(fresh)
+    fresh
+}
+
+pub fn Sequence.next(mut sequence: Sequence) -> Id needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    sequence.next_at(clock_ms()?)?
+}

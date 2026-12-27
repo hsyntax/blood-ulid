@@ -1,0 +1,10 @@
+namespace example;
+
+pub fn main() fails { ulid.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let sequence = ulid.Sequence.new()
+        let first = sequence.next()?
+        let second = sequence.next()?
+        std.sys.Stdio.write_out("$first\n$second\n")?
+    }
+}

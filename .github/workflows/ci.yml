@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.24
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 4 -o blood.tar.gz https://github.com/anomalyco/blood/releases/download/v0.0.24/blood-0.0.24-linux-x86_64.tar.gz
+          echo 'e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94  blood.tar.gz' | sha256sum -c -
+          mkdir blood
+          tar -xzf blood.tar.gz -C blood
+          echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - name: Verify library and build example
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test --dev src/
+          blood test --release src/
+          mkdir -p dist
+          blood build --release example.main -o dist/example
+          ./dist/example
+      - name: Install as a Git dependency
+        run: ./test-install.sh

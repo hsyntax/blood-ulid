@@ -1,0 +1,76 @@
+namespace ulid;
+
+// Explore all six-step histories over three wall-clock readings. Initial
+// states include the two suffix boundaries that uniform sampling rarely hits.
+@derive(Copy, Eq, Hash)
+priv struct State {
+    priv last: Option<Id> = .None,
+    priv steps: u64 = 0,
+    priv broken: bool = false,
+}
+
+@derive(Copy)
+priv struct ClockModel { priv reset_on_rollback: bool = false }
+
+impl verify.Named<u64> for ClockModel {
+    fn action_name(_m: Self, ms: u64) -> str { "issue at $ms" }
+}
+
+impl verify.Model<State, u64> for ClockModel {
+    fn init(_m: Self, mut out: Vec<State>) {
+        out.push(State {})
+        for high in [0u64, 0xffff] {
+            out.push(State { last: .Some(Id { hi: (1u64 << 16) | high, lo: std.u64.MAX - 1 }) })
+        }
+    }
+
+    fn actions(_m: Self, s: State, mut out: Vec<u64>) {
+        if s.steps < 6 {
+            for ms in 0..3 { out.push(ms) }
+        }
+    }
+
+    fn step(m: Self, s: State, ms: u64) -> Option<State> {
+        let stream = Sequence { last: s.last }
+        let exhausted = false
+        let expected_ms = ms
+        if s.last is .Some(old) {
+            if ms <= old.timestamp_ms() {
+                expected_ms = old.timestamp_ms()
+                exhausted = old == (Id { hi: (expected_ms << 16) | 0xffff, lo: std.u64.MAX })
+            }
+            if m.reset_on_rollback && ms < old.timestamp_ms() { stream = Sequence.new() }
+        }
+        let result = provide { Fill(0) } { try stream.next_at(ms) }
+        let broken = match result {
+            .Ok(id) => exhausted || id.timestamp_ms() != expected_ms || stream.last != .Some(id) ||
+                (if s.last is .Some(old) { !(std.Ord.cmp(old, id) is .Less) } else { false }),
+            .Err(Error.Exhausted) => !exhausted || stream.last != s.last,
+            .Err(_) => true,
+        }
+        .Some(State { last: stream.last, steps: s.steps + 1, broken })
+    }
+
+    fn check(_m: Self, s: State, mut failures: Vec<verify.FailureId>) {
+        if s.broken {
+            failures.push(verify.FailureId.invariant("issue", .Custom("invalid sequence transition")))
+        }
+    }
+}
+
+test "bounded sequence histories preserve order and leave failed calls atomic" {
+    let spec = verify.spec<ClockModel, State, u64>(ClockModel {})
+    let graph = spec.explore(.{ name: "ULID sequence", deadlock: false })
+    let finished = false
+    for i in 0..graph.states_len() {
+        if graph.get_cloned(i) is .Some(state) {
+            if state.steps == 6 { finished = true }
+        }
+    }
+    assert finished
+    let bad = verify.spec<ClockModel, State, u64>(ClockModel { reset_on_rollback: true })
+    verify.assert_all_break([
+        verify.breaks("rollback loses ordering", bad.try_explore(.{ name: "rollback", deadlock: false }).verdict,
+            op: .Some("issue"), kind: .Some(.Custom("invalid sequence transition"))),
+    ])
+}

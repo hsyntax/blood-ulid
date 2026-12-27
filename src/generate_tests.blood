@@ -1,0 +1,97 @@
+namespace ulid;
+
+priv layer Fill(value: u8): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(n, value) }
+}
+
+priv layer Broken: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: std.os.EIO } }
+}
+
+priv layer Short: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { Vec.filled<u8>(9, 0) }
+}
+
+priv layer BeforeEpoch: std.sys.Clock {
+    fn now() -> u64 { 0 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: -1 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+test "injected clock uses whole Unix milliseconds and randomness fills the suffix" {
+    provide { std.sys.Clock.Test, Fill(0xab) } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_700_000_000_123_999_999))
+        let id = generate()?
+        assert id == from_parts(1_700_000_000_123, [0xabu8; 10])?
+        let stream = Sequence.new()
+        assert stream.next()? == id
+        std.sys.Clock.Test.reset()
+        assert stream.next()? == increment(id)?
+    }
+    provide { BeforeEpoch, Fill(0) } {
+        assert (try generate()) is .Err(Error.InvalidTimestamp)
+    }
+}
+
+test "random source failure never substitutes a predictable suffix or consumes state" {
+    let stream = Sequence.new()
+    provide { Fill(0) } { let _ = stream.next_at(7)? }
+    provide { Broken } {
+        assert (try stream.next_at(8)) is .Err(Error.RandomUnavailable)
+        assert stream.next_at(7)?.encode() == "00000000070000000000000001"
+    }
+    provide { Short } {
+        assert (try generate_at(0)) is .Err(Error.RandomUnavailable)
+    }
+}
+
+test "monotonic suffix carries, exhausts without wrapping, and resets on clock advance" {
+    let id = parse("01BX5ZZKBKACTAV9WEVGEMMVRZ")?
+    assert increment(id)?.encode() == "01BX5ZZKBKACTAV9WEVGEMMVS0"
+    let carry = from_parts(9, [0u8, 7, 255, 255, 255, 255, 255, 255, 255, 255])?
+    assert increment(carry)? == from_parts(9, [0u8, 8, 0, 0, 0, 0, 0, 0, 0, 0])?
+    provide { Fill(255) } {
+        let stream = Sequence.new()
+        let max = stream.next_at(9)?
+        for ms in [9u64, 0, 9] {
+            assert (try stream.next_at(ms)) is .Err(Error.Exhausted)
+            assert stream.last == .Some(max)
+        }
+        assert stream.next_at(10)?.timestamp_ms() == 10
+    }
+}
+
+test "one stream strictly increases through arbitrary clock jumps" {
+    verify.property(name: "monotonic order", trials: 256) { mut t =>
+        let stream = Sequence.new()
+        let latest = 0u64
+        provide { Fill(0) } {
+            for _ in 0..32 {
+                let ms = t.pick(16)
+                let before = stream.last
+                let .Ok(id) = try stream.next_at(ms) else { return false }
+                if before is .Some(previous) {
+                    if !(std.Ord.cmp(previous, id) is .Less) { return false }
+                }
+                latest = std.num.max(latest, ms)
+                if id.timestamp_ms() != latest { return false }
+            }
+            true
+        }
+    }
+}
+
+test "increment carries through any suffix byte without changing the timestamp" {
+    verify.property(name: "80-bit carry", trials: 256) { mut t =>
+        let bytes = sample(mut t)
+        let i = 6 + t.pick(10)
+        bytes[i] = t.pick(255).to_u8()
+        for offset in (i + 1)..16 { bytes[offset] = 255 }
+        let .Ok(id) = try from_bytes(bytes) else { return false }
+        let .Ok(next) = try increment(id) else { return false }
+        bytes[i] += 1
+        for offset in (i + 1)..16 { bytes[offset] = 0 }
+        next.to_bytes() == bytes
+    }
+}

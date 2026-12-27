@@ -1,0 +1,81 @@
+/// A 128-bit ULID ordered by Unix milliseconds, then by the 80-bit suffix.
+namespace ulid;
+
+pub const MAX_TIMESTAMP_MS: u64 = 0xffff_ffff_ffff
+priv const ALPHABET: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidLength, InvalidCharacter, Overflow, InvalidTimestamp, RandomUnavailable, Exhausted }
+
+@derive(Copy, Eq, Ord, Hash)
+pub struct Id {
+    priv hi: u64,
+    priv lo: u64,
+}
+
+/// The first six bytes contain the timestamp, most significant byte first.
+pub fn from_bytes(bytes: [u8]) -> Id fails { Error } {
+    if bytes.len() != 16 { fail Error.InvalidLength }
+    Id { hi: std.bytes.load_u64_le(bytes, 0).swap_bytes(), lo: std.bytes.load_u64_le(bytes, 8).swap_bytes() }
+}
+
+pub fn Id.to_bytes(id: Id) -> [u8; 16] {
+    let bytes = [0u8; 16]
+    for i in 0..8 {
+        let shift = 8 * (7 - i)
+        bytes[i] = ((id.hi >> shift) & 255).to_u8()
+        bytes[i + 8] = ((id.lo >> shift) & 255).to_u8()
+    }
+    bytes
+}
+
+pub fn Id.timestamp_ms(id: Id) -> u64 { id.hi >> 16 }
+
+/// Compose a ULID without reading the clock or the random source.
+pub fn from_parts(timestamp_ms: u64, randomness: [u8]) -> Id fails { Error } {
+    if timestamp_ms > MAX_TIMESTAMP_MS { fail Error.InvalidTimestamp }
+    if randomness.len() != 10 { fail Error.InvalidLength }
+    let high = (randomness[0].to_u64() << 8) | randomness[1].to_u64()
+    Id { hi: (timestamp_ms << 16) | high, lo: std.bytes.load_u64_le(randomness, 2).swap_bytes() }
+}
+
+priv fn digit(byte: u8) -> u64 fails { Error } {
+    let c = std.text.ascii_upper(byte)
+    if c >= 48 && c <= 57 { return c.to_u64() - 48 }
+    // Crockford Base32 skips I, L, O and U. Accept no aliases.
+    for i in 10..32 {
+        if ALPHABET.byte(i) == c { return i }
+    }
+    fail Error.InvalidCharacter
+}
+
+/// Accept either case. The leading digit holds only three bits.
+pub fn parse(text: str) -> Id fails { Error } {
+    if text.len() != 26 { fail Error.InvalidLength }
+    let hi = 0u64
+    let lo = digit(text.byte(0))?
+    if lo > 7 { fail Error.Overflow }
+    for i in 1..26 {
+        hi = (hi << 5) | (lo >> 59)
+        lo = (lo << 5) | digit(text.byte(i))?
+    }
+    Id { hi, lo }
+}
+
+impl std.Show for Id {
+    fn show(id: Id, mut out: str) {
+        let first = id.hi >> 61
+        out.push(ALPHABET[first..first + 1])
+        let hi = id.hi
+        let lo = id.lo
+        for _ in 0..25 {
+            let index = (hi >> 56) & 31
+            out.push(ALPHABET[index..index + 1])
+            hi = (hi << 5) | (lo >> 59)
+            lo = lo << 5
+        }
+    }
+}
+
+/// Canonical uppercase text, also used by string interpolation.
+pub fn Id.encode(id: Id) -> str { std.text.show(id) }
