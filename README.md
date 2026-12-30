@@ -1,6 +1,6 @@
 # blood-ulid
 
-Generate, parse and sort [ULIDs](https://github.com/ulid/spec) in Blood 0.0.26. The library uses the standard library only. Generation reads `std.sys.Clock` and `std.sys.Random`, so tests can provide deterministic layers. The codec is pure.
+Generate, parse and sort [ULIDs](https://github.com/ulid/spec) in Blood 0.0.27. The library uses the standard library only. Generation reads `std.sys.Clock` and `std.sys.Random`, so tests can provide deterministic layers. The codec is pure.
 
 ## Install
 
